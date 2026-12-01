@@ -32,3 +32,13 @@ export function generateCurrentMonthPayments(toMonth = null) {
 export function rentalPaymentHistory(rentalId) {
   return api.get(`/rentals/${rentalId}/payments`).then((r) => r.data)
 }
+
+// Compare already stored invoices against the saved exact-date rent history.
+// GET is read-only; POST requires explicit administrator selection.
+export function previewInvoiceCorrections(rentalTenantId) {
+  return api.get(`/rent-payments/occupants/${rentalTenantId}/invoice-corrections`).then((r) => r.data)
+}
+
+export function applyInvoiceCorrections(rows) {
+  return api.post('/rent-payments/invoice-corrections', rows).then((r) => r.data)
+}
