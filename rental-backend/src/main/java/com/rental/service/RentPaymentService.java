@@ -1,5 +1,9 @@
 package com.rental.service;
 
+import com.rental.dto.InvoiceCorrectionCandidate;
+import com.rental.dto.InvoiceCorrectionPreview;
+import com.rental.dto.InvoiceCorrectionRequest;
+import com.rental.dto.InvoiceCorrectionResult;
 import com.rental.dto.MarkPaidRequest;
 import com.rental.dto.RentPaymentRequest;
 import com.rental.dto.RentPaymentResponse;
@@ -14,6 +18,7 @@ import com.rental.exception.ResourceNotFoundException;
 import com.rental.mapper.RentPaymentMapper;
 import com.rental.repository.RentPaymentRepository;
 import com.rental.repository.RentalRepository;
+import com.rental.repository.RentalTenantRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,6 +28,8 @@ import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 
 @Service
 @RequiredArgsConstructor
@@ -31,6 +38,7 @@ public class RentPaymentService {
 
     private final RentPaymentRepository rentPaymentRepository;
     private final RentalRepository rentalRepository;
+    private final RentalTenantRepository rentalTenantRepository;
     private final RentPaymentMapper rentPaymentMapper;
     private final TenantRentRateService tenantRentRateService;
 
@@ -51,6 +59,100 @@ public class RentPaymentService {
                 .sorted((a, b) -> b.getPeriodMonth().compareTo(a.getPeriodMonth()))
                 .map(rentPaymentMapper::toResponse)
                 .toList();
+    }
+
+    /**
+     * Read-only comparison against the saved date-based rent timeline. A changed
+     * rent schedule NEVER implicitly edits old invoices. The administrator must
+     * review and explicitly submit selected eligible rows.
+     */
+    @Transactional(readOnly = true)
+    public InvoiceCorrectionPreview previewInvoiceCorrections(Long rentalTenantId) {
+        RentalTenant occupant = rentalTenantRepository.findById(rentalTenantId)
+                .orElseThrow(() -> new ResourceNotFoundException("Rental occupant not found: " + rentalTenantId));
+        List<InvoiceCorrectionCandidate> eligible = new ArrayList<>();
+        int protectedMismatches = 0;
+        int monthsWithoutRentRate = 0;
+        for (RentPayment payment : rentPaymentRepository.findByRentalTenantIdOrderByPeriodMonthAsc(rentalTenantId)) {
+            if (!insideTenantStay(occupant, payment.getPeriodMonth())) continue;
+            BigDecimal scheduled = tenantRentRateService.rentFor(occupant, payment.getPeriodMonth());
+            if (scheduled == null) {
+                monthsWithoutRentRate++;
+                continue; // Do not assign an invented amount to a period gap.
+            }
+            if (payment.getAmountDue().compareTo(scheduled) == 0) continue;
+            if (isUntouchedUnpaid(payment)) {
+                eligible.add(new InvoiceCorrectionCandidate(payment.getId(), rentalTenantId,
+                        payment.getPeriodMonth(), payment.getAmountDue(), scheduled));
+            } else {
+                protectedMismatches++;
+            }
+        }
+        return new InvoiceCorrectionPreview(eligible, protectedMismatches, monthsWithoutRentRate);
+    }
+
+    /**
+     * All-or-nothing, explicit reconciliation of selected invoice IDs.
+     * Rechecks occupant ownership, original amount, date-based schedule and
+     * untouched/UNPAID status in the transaction to reject stale previews.
+     */
+    public InvoiceCorrectionResult applyInvoiceCorrections(List<InvoiceCorrectionRequest> requests) {
+        if (requests == null || requests.isEmpty() || requests.size() > 500) {
+            throw new BusinessRuleException("Select between 1 and 500 unpaid invoices to correct");
+        }
+        Set<Long> seen = new HashSet<>();
+        List<RentPayment> selectedPayments = new ArrayList<>();
+        List<BigDecimal> correctedAmounts = new ArrayList<>();
+        // Lock in a consistent order so two browser tabs cannot silently
+        // overwrite a payment that changed after the preview was rendered.
+        List<InvoiceCorrectionRequest> ordered = new ArrayList<>(requests);
+        ordered.sort(java.util.Comparator.nullsFirst(java.util.Comparator.comparing(
+                InvoiceCorrectionRequest::paymentId,
+                java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()))));
+        for (InvoiceCorrectionRequest request : ordered) {
+            if (request == null || request.paymentId() == null || request.rentalTenantId() == null
+                    || request.existingAmountDue() == null || request.scheduledAmountDue() == null
+                    || !seen.add(request.paymentId())) {
+                throw new BusinessRuleException("Invalid or duplicate payment correction selection");
+            }
+            RentPayment payment = rentPaymentRepository.findByIdForUpdate(request.paymentId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Payment not found: " + request.paymentId()));
+            if (payment.getRentalTenant() == null
+                    || !request.rentalTenantId().equals(payment.getRentalTenant().getId())) {
+                throw new BusinessRuleException("Invoice does not belong to the selected tenant stay");
+            }
+            RentalTenant occupant = payment.getRentalTenant();
+            if (!insideTenantStay(occupant, payment.getPeriodMonth()) || !isUntouchedUnpaid(payment)) {
+                throw new BusinessRuleException("An invoice has changed or contains recorded payment activity. Refresh the preview.");
+            }
+            BigDecimal scheduled = tenantRentRateService.rentFor(occupant, payment.getPeriodMonth());
+            if (scheduled == null || payment.getAmountDue().compareTo(request.existingAmountDue()) != 0
+                    || scheduled.compareTo(request.scheduledAmountDue()) != 0
+                    || scheduled.compareTo(payment.getAmountDue()) == 0) {
+                throw new BusinessRuleException("The rent schedule or invoice amount changed. Refresh the preview.");
+            }
+            selectedPayments.add(payment);
+            correctedAmounts.add(scheduled);
+        }
+        // No writes occur until ALL rows have passed validation.
+        for (int i = 0; i < selectedPayments.size(); i++) {
+            selectedPayments.get(i).setAmountDue(correctedAmounts.get(i));
+        }
+        return new InvoiceCorrectionResult(selectedPayments.size());
+    }
+
+    private boolean isUntouchedUnpaid(RentPayment payment) {
+        return payment.getStatus() == PaymentStatus.UNPAID
+                && (payment.getAmountPaid() == null || payment.getAmountPaid().signum() == 0)
+                && payment.getPaymentDate() == null && payment.getPaymentMethod() == null
+                && (payment.getNotes() == null || payment.getNotes().isBlank());
+    }
+
+    private boolean insideTenantStay(RentalTenant occupant, LocalDate month) {
+        if (month == null || occupant.getStartDate() == null) return false;
+        LocalDate first = occupant.getStartDate().withDayOfMonth(1);
+        LocalDate last = occupant.getEndDate() == null ? null : occupant.getEndDate().withDayOfMonth(1);
+        return !month.isBefore(first) && (last == null || !month.isAfter(last));
     }
 
     public RentPaymentResponse get(Long id) {

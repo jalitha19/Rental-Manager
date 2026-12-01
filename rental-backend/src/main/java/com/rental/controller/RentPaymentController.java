@@ -1,5 +1,8 @@
 package com.rental.controller;
 
+import com.rental.dto.InvoiceCorrectionPreview;
+import com.rental.dto.InvoiceCorrectionRequest;
+import com.rental.dto.InvoiceCorrectionResult;
 import com.rental.dto.MarkPaidRequest;
 import com.rental.dto.RentPaymentRequest;
 import com.rental.dto.RentPaymentResponse;
@@ -28,6 +31,18 @@ public class RentPaymentController {
             @RequestParam(required = false) PaymentStatus status
     ) {
         return rentPaymentService.list(rentalId, periodMonth, year, status);
+    }
+
+    /** Preview only. Payment amounts are NOT changed by editing rental terms. */
+    @GetMapping("/api/rent-payments/occupants/{rentalTenantId}/invoice-corrections")
+    public InvoiceCorrectionPreview previewCorrections(@PathVariable Long rentalTenantId) {
+        return rentPaymentService.previewInvoiceCorrections(rentalTenantId);
+    }
+
+    /** Explicitly correct only selected, verified, untouched unpaid invoices. */
+    @PostMapping("/api/rent-payments/invoice-corrections")
+    public InvoiceCorrectionResult applyCorrections(@Valid @RequestBody List<@Valid InvoiceCorrectionRequest> requests) {
+        return rentPaymentService.applyInvoiceCorrections(requests);
     }
 
     @GetMapping("/api/rent-payments/{id}")

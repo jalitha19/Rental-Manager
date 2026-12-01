@@ -173,9 +173,10 @@ public class RentalService {
                     occupant.setStartDate(change.startDate());
                     tenantRentRateService.replacePeriods(occupant, change.rentPeriods());
                     occupant.setMonthlyRent(latestRate);
-                    // Never rewrite historical invoices. Current month's untouched invoice
-                    // may reflect the newly confirmed current rent, as in the old workflow.
-                    reconcileUnpaidPayments(rental, occupant, false, Boolean.TRUE.equals(change.generateMissingPayments()));
+                    // Rent schedules never automatically rewrite any existing invoice.
+                    // The administrator can preview and explicitly correct untouched UNPAID
+                    // invoice amounts from the dedicated payment-correction flow.
+                    reconcileUnpaidPayments(rental, occupant, true, Boolean.TRUE.equals(change.generateMissingPayments()));
                 } else {
                     if (rentChanged) applyRentChange(occupant, change.monthlyRent(), change.rentEffectiveMonth());
                     occupant.setStartDate(change.startDate());
@@ -404,7 +405,7 @@ public class RentalService {
                         tenantRentRateService.validatePeriods(staying.getStartDate(), update.rentPeriods());
                         tenantRentRateService.replacePeriods(staying, update.rentPeriods());
                         staying.setMonthlyRent(update.rentPeriods().get(update.rentPeriods().size() - 1).monthlyRent());
-                        reconcileUnpaidPayments(current, staying, false, Boolean.TRUE.equals(update.generateMissingPayments()));
+                        reconcileUnpaidPayments(current, staying, true, Boolean.TRUE.equals(update.generateMissingPayments()));
                     }
                 }
                 syncSummary(current);
